@@ -37,7 +37,7 @@ Options > Mods > Map Preview > **Config**. Each button steps through its values.
 
 ## Install
 
-Made for Horizon **Nightly 2026-12-13 · 7ec3f5b**.
+Made for Horizon **Nightly 2026-12-20 · c666da0**.
 It patches the game, so it builds only on that exact Horizon build: if the launcher lists it as
 **Left out**, switch your instance to that Nightly, or wait for the version made for yours.
 
