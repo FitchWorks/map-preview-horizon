@@ -37,9 +37,8 @@ Options > Mods > Map Preview > **Config**. Each button steps through its values.
 
 ## Install
 
-Made for Horizon **Nightly 2026-12-20 · c666da0**.
-It patches the game, so it builds only on that exact Horizon build: if the launcher lists it as
-**Left out**, switch your instance to that Nightly, or wait for the version made for yours.
+Made for Horizon **Nightly 2026-12-23 · fe2aeab** (Minecraft 26.4). Since 2.0.10 it uses only Horizon's mod API and no
+longer patches the game, so it carries over to later Nightlies by itself while the API items it uses stay the same.
 
 From GitHub:
 
@@ -60,24 +59,22 @@ files aren't read.
 ## Compatibility
 
 The tooltip and slot pictures come from a Part on the filled map item (`tooltip_component`,
-`tooltip_component_draw`, `item_decorations`). The mod API doesn't show a client mod a map's pixels, so the mod also
-patches one game function (`[[native.mixin]]` in `horizon-mod.toml`): a HEAD on `game/interface/play_input.rs`
-`input_hud_begin`, which each frame hands over the pictures of the maps being drawn (`Game.maps`), Horizon's map
-palette and the textures the frame and glass are cut from. It works on the Horizon build it is made for; a later
-Horizon that changes those needs an update.
+`tooltip_component_draw`, `item_decorations`). The maps' pictures and colours (`map_data`, `map_palette`) and the
+textures the frame and glass are cut from (`resource`) are read through the mod API too, so
+there is no game patch. Another mod that draws over the filled map's slot can still overlap it.
 
 ## How it works
 
 | File | What it is |
 |---|---|
-| `horizon-mod.toml` | The manifest: id, version, the Horizon build it is made for, and the game patch |
-| `src/lib.rs` | The settings page, and the filled map's Part: tooltip space and picture, slot picture and count |
+| `horizon-mod.toml` | The manifest: id, version, and the Horizon build it is made for |
+| `src/lib.rs` | The settings page, the maps and textures read from the game, and the filled map's Part: tooltip space and picture, slot picture and count |
 | `src/preview.rs` | The settings, map colours, picture runs as rectangles and rotated quads, and the frame and glass cut from the resource pack's textures, with their tests |
-| `src/mixins/maps.rs` | The game patch: the maps' pictures, the palette and the textures |
+| `src/png.rs` | Reads those textures' PNG files, with its tests and their files (`src/png_fixtures.rs`) |
 | `assets/map_preview/lang/en_us.json` | The settings page's text |
 
 Pictures are drawn as filled rectangles or rotated quadrilaterals, one per run of same-coloured pixels in a row. A
-map shows its preview from the frame after it is first drawn. The mod only reads map data the client already has; it
+map being drawn is read again every tick, so it fills in as you explore. The mod only reads map data the client already has; it
 has no network, file or process access beyond Horizon's own settings for the mod.
 
 ```sh

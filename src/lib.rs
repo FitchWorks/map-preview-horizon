@@ -1,14 +1,15 @@
 //! Map Preview on Horizon's mod API: a Part on the filled map item draws its
-//! picture in the tooltip and in the slot. The client's map pictures come from
-//! the game patch in `src/mixins/maps.rs` (see horizon-mod.toml), as the mod
-//! API has no client read of a map's pixels.
+//! picture in the tooltip and in the slot. The maps' pictures and colours and
+//! the textures the slot's frame is cut from are all read through the API, so
+//! the mod patches nothing in the game.
 use mod_api::{
-    self, ClientHost, ClientTickPostEvent, Hooks, ItemDecorationsEvent, ItemPart, ItemStack,
-    Registrar, RegistrationContext, SettingChangedEvent, SettingSpec, Tag, Text,
-    TooltipComponentDrawEvent, TooltipComponentEvent,
+    self, ClientHost, ClientTickPostEvent, Hooks, Identifier, ItemDecorationsEvent, ItemPart,
+    ItemStack, PackType, Registrar, RegistrationContext, SettingChangedEvent, SettingSpec, Tag, Text,
+    TextureAtlas, TextureAtlasStitchedEvent, TooltipComponentDrawEvent, TooltipComponentEvent,
 };
 
-/// The mod's logic, also read by the game patch.
+mod png;
+/// The mod's logic.
 pub mod preview;
 
 use preview::{self as m, OPTS, Settings};
@@ -38,6 +39,31 @@ fn locking(stack: &ItemStack) -> bool {
     int_component(stack, "minecraft:map_post_processing") == Some(0)
 }
 
+/// Map `id`'s picture as the client has it now.
+fn picture(host: &dyn ClientHost, id: i32) -> Option<m::MapPicture> {
+    host.map_data(id).map(|map| m::MapPicture { colors: map.colors, locked: map.locked })
+}
+
+/// Map `id` is being drawn: each tick keeps its picture up to date from now
+/// on, and one not kept yet is read at once.
+fn want(host: &dyn ClientHost, id: i32) {
+    m::want(id);
+    if m::with_map(id, |_, _| ()).is_none()
+        && let Some(map) = picture(host, id)
+    {
+        m::set_maps(|| host.map_palette(), vec![(id, Some(map))]);
+    }
+}
+
+/// Texture `name` as the player's resource packs have it.
+fn texture(host: &dyn ClientHost, name: &str) -> Option<m::Sprite> {
+    let id = Identifier::parse(&format!("minecraft:textures/{name}.png")).ok()?;
+    m::first_frame(png::decode(&host.resource(PackType::ClientResources, &id)?)?)
+}
+
+/// The map background behind a tooltip's picture.
+const CHECKER: &str = "map/map_background_checkerboard";
+
 #[derive(Default)]
 struct MapPreview;
 
@@ -64,9 +90,30 @@ impl Hooks for MapPreview {
         m::set_settings(read(&*host));
     }
 
-    /// Each tick, the title screen too: the settings.
+    /// Each tick, the title screen too: the settings, and the pictures of the
+    /// maps drawn since the last one (a map being explored fills in).
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         m::set_settings(read(&*host));
+        let maps: Vec<_> = m::take_wanted().into_iter().map(|id| (id, picture(&*host, id))).collect();
+        if !maps.is_empty() {
+            m::set_maps(|| host.map_palette(), maps);
+        }
+    }
+
+    /// The resource packs' textures are in (at the start and after each
+    /// reload): the ones the slot's frame and glass are cut from, and the
+    /// size of the tooltip's map background.
+    fn texture_atlas_stitched(&self, host: &mut dyn ClientHost, event: &mut TextureAtlasStitchedEvent) {
+        if event.atlas != TextureAtlas::Gui {
+            return;
+        }
+        m::set_sprites(&m::FrameSprites {
+            map: texture(&*host, "item/map"),
+            filled: texture(&*host, "item/filled_map"),
+            glass: texture(&*host, "block/glass"),
+        });
+        let region = Identifier::parse(CHECKER).ok().and_then(|id| host.gui_sprite(&id));
+        m::set_checker(region.map(|r| r.size.map(|side| side as f32)));
     }
 }
 
@@ -79,7 +126,7 @@ impl ItemPart for FilledMap {
     /// client has the map and the settings show it.
     fn tooltip_component(&self, host: &dyn ClientHost, event: &mut TooltipComponentEvent<'_>) -> Option<[f32; 2]> {
         let id = map_id(event.stack)?;
-        m::want(id);
+        want(host, id);
         m::with_map(id, |_, _| ())?;
         let settings = m::current();
         let side = settings.tooltip_side(host.modifiers().shift())?;
@@ -89,7 +136,7 @@ impl ItemPart for FilledMap {
     }
 
     /// The tooltip's picture, in the space `tooltip_component` asked for.
-    fn tooltip_component_draw(&self, _: &dyn ClientHost, event: &mut TooltipComponentDrawEvent<'_>) {
+    fn tooltip_component_draw(&self, host: &dyn ClientHost, event: &mut TooltipComponentDrawEvent<'_>) {
         let Some(id) = map_id(event.stack) else {
             return;
         };
@@ -98,7 +145,7 @@ impl ItemPart for FilledMap {
         if !m::claimed(id) {
             return;
         }
-        m::want(id);
+        want(host, id);
         let settings = m::current();
         let Some(side) = settings.tooltip_side(true) else {
             return;
@@ -112,7 +159,7 @@ impl ItemPart for FilledMap {
                 let total = side + 2.0 * pad;
                 let [sw, sh] = m::checker_size().unwrap_or([64.0, 64.0]);
                 let back = [top[0], top[1], total, total];
-                if !draw.sprite("map/map_background_checkerboard", [0.0, 0.0, sw, sh], back, None) {
+                if !draw.sprite(CHECKER, [0.0, 0.0, sw, sh], back, None) {
                     draw.fill(back, m::PAPER);
                 }
                 ([top[0] + pad, top[1] + pad], side)
@@ -140,7 +187,7 @@ impl ItemPart for FilledMap {
         let Some(id) = map_id(event.stack) else {
             return;
         };
-        m::want(id);
+        want(host, id);
         let (x, y) = (event.x, event.y);
         let draw = &mut *event.draw;
         let style = settings.get(m::o::SLOT_STYLE);

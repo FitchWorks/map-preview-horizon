@@ -2,9 +2,8 @@
 // copy of it in its inventory slot instead of the plain map icon. Inspired by
 // the Map Tooltip and Map in Slot mods, written from scratch on Horizon's mod
 // API (none of their code). This module is the mod's logic and its tests; the
-// hooks and the map item's Part are in lib.rs, and the game patch that hands
-// over the maps' pictures in mixins/maps.rs (it reaches this crate as
-// `mod_map_preview`).
+// hooks and the map item's Part, which read the maps and textures from the
+// game, are in lib.rs.
 //
 // The pictures come from the maps this client already has (the ones the
 // server sent, as for any map you carry); a map the client hasn't been sent
@@ -850,6 +849,15 @@ pub fn runs_to_rects(runs: &[FrameRun], at: [f32; 2], step: [f32; 2]) -> Vec<Rec
 /// One texture the slot's frame and glass are cut from: its RGBA pixels, width and height.
 pub type Sprite = (Vec<u8>, u32, u32);
 
+/// The first frame of a texture: an animated one is a column of squares.
+pub fn first_frame((mut rgba, w, h): Sprite) -> Option<Sprite> {
+    if h > w && h.is_multiple_of(w) {
+        rgba.truncate(w as usize * w as usize * 4);
+        return Some((rgba, w, w));
+    }
+    (w > 0 && h > 0).then_some((rgba, w, h))
+}
+
 /// The textures the slot's map frame and glass are made from, taken from the
 /// player's resource packs (`item/map`, `item/filled_map`, `block/glass`).
 #[derive(Default)]
@@ -923,11 +931,8 @@ struct State {
     /// Unit-origin (`[0.0, 0.0]`) slot geometry keyed by `(map_id, style_key)`;
     /// `set_maps` drops a map's entries when its colours change.
     slot_cache: HashMap<(i32, u8), CachedSlot>,
-    /// The maps asked for since the game patch last ran: it hands over their
-    /// pictures next frame.
+    /// The maps drawn since the last tick, which reads their pictures again.
     wanted: HashSet<i32>,
-    /// The resource packs' revision the frames were made from.
-    sprites_revision: Option<u64>,
     frames: Option<CachedFrames>,
     /// The map background's size in its own pixels.
     checker: Option<[f32; 2]>,
@@ -957,25 +962,27 @@ pub fn claimed(id: i32) -> bool {
     STATE.with_borrow(|s| s.claimed == Some(id))
 }
 
-/// Map `id` is about to be drawn: the game patch hands its picture over next frame.
+/// Map `id` is being drawn: the next tick reads its picture again.
 pub fn want(id: i32) {
     STATE.with_borrow_mut(|s| {
         s.wanted.insert(id);
     });
 }
 
-/// The maps asked for since last time (the game patch reads them).
+/// The maps drawn since last time.
 pub fn take_wanted() -> Vec<i32> {
     STATE.with_borrow_mut(|s| s.wanted.drain().collect())
 }
 
-/// What the game patch hands over: the palette (once), and the pictures of
-/// the maps asked for (`maps`); previously seen maps are kept cached so
-/// moving the cursor between map items never drops a frame.
-pub fn set_maps(palette: &[u32], maps: Vec<(i32, MapPicture)>) {
+/// The pictures just read from the game (`maps`), and its palette (`palette`,
+/// asked once). A map the client doesn't have (None: another world's, say) is
+/// forgotten; the others seen before are kept, so moving the cursor between
+/// map items never drops a frame.
+pub fn set_maps(palette: impl FnOnce() -> Vec<u32>, maps: Vec<(i32, Option<MapPicture>)>) {
+    let palette = STATE.with_borrow(|s| s.palette.is_empty()).then(palette);
     STATE.with_borrow_mut(|s| {
-        if s.palette.is_empty() {
-            s.palette = palette.to_vec();
+        if let Some(palette) = palette {
+            s.palette = palette;
         }
         if s.maps.len() > 512 {
             let keep: HashSet<i32> = maps.iter().map(|(id, _)| *id).collect();
@@ -983,6 +990,11 @@ pub fn set_maps(palette: &[u32], maps: Vec<(i32, MapPicture)>) {
             s.slot_cache.retain(|(id, _), _| keep.contains(id));
         }
         for (id, pic) in maps {
+            let Some(pic) = pic else {
+                s.maps.remove(&id);
+                s.slot_cache.retain(|&(cid, _), _| cid != id);
+                continue;
+            };
             let changed = s.maps.get(&id).is_none_or(|old| old.colors != pic.colors);
             if changed {
                 s.slot_cache.retain(|&(cid, _), _| cid != id);
@@ -1060,19 +1072,15 @@ pub fn with_map<R>(id: i32, f: impl FnOnce(&MapPicture, &[u32]) -> R) -> Option<
     STATE.with_borrow(|s| s.maps.get(&id).map(|m| f(m, &s.palette)))
 }
 
-/// The resource packs' revision the frames were last made from.
-pub fn sprites_revision() -> Option<u64> {
-    STATE.with_borrow(|s| s.sprites_revision)
+/// New textures (the resource packs changed): the frames are made again.
+pub fn set_sprites(sprites: &FrameSprites) {
+    let frames = CachedFrames::build(sprites);
+    STATE.with_borrow_mut(|s| s.frames = Some(frames));
 }
 
-/// New textures (the resource packs changed): the frames are made again.
-pub fn set_sprites(revision: u64, sprites: &FrameSprites, checker: Option<[f32; 2]>) {
-    let frames = CachedFrames::build(sprites);
-    STATE.with_borrow_mut(|s| {
-        s.sprites_revision = Some(revision);
-        s.frames = Some(frames);
-        s.checker = checker;
-    });
+/// The map background's size in its own pixels, None without one.
+pub fn set_checker(size: Option<[f32; 2]>) {
+    STATE.with_borrow_mut(|s| s.checker = size);
 }
 
 /// The map background's size in its own pixels.
@@ -1338,8 +1346,8 @@ mod tests {
             filled: Some((filled_16.clone(), 16, 16)),
             glass: Some((glass_16.clone(), 16, 16)),
         };
-        set_sprites(99, &sprites, Some([64.0, 64.0]));
-        assert_eq!(sprites_revision(), Some(99));
+        set_sprites(&sprites);
+        set_checker(Some([64.0, 64.0]));
         assert_eq!(checker_size(), Some([64.0, 64.0]));
         let (item_rects, full_rects) = slot_overlays([10.0, 20.0], true);
         assert!(!item_rects.is_empty());
@@ -1354,7 +1362,7 @@ mod tests {
         claim(7);
         assert!(claimed(7));
         assert!(!claimed(8));
-        // Maps asked for are handed over by the game patch; the others are dropped.
+        // Each map drawn is read again once.
         want(3);
         want(3);
         want(5);
@@ -1362,11 +1370,22 @@ mod tests {
         wanted.sort();
         assert_eq!(wanted, [3, 5]);
         assert!(take_wanted().is_empty());
-        set_maps(&[1, 2], vec![(3, MapPicture { colors: vec![4; 9], locked: true })]);
+        set_maps(|| vec![1, 2], vec![(3, Some(MapPicture { colors: vec![4; 9], locked: true })), (5, None)]);
         assert_eq!(with_map(3, |m, palette| (m.colors.len(), m.locked, palette.len())), Some((9, true, 2)));
         assert!(with_map(5, |_, _| ()).is_none());
-        set_maps(&[9], Vec::new());
+        set_maps(|| panic!("the palette is asked once"), Vec::new());
         assert_eq!(with_map(3, |_, p| p.len()), Some(2), "cached map retained across frames");
+        set_maps(Vec::new, vec![(3, None)]);
+        assert!(with_map(3, |_, _| ()).is_none(), "a map the client no longer has is forgotten");
+    }
+
+    #[test]
+    fn an_animated_texture_gives_its_first_frame() {
+        let column = (vec![7; 16 * 48 * 4], 16, 48);
+        assert_eq!(first_frame(column).map(|(px, w, h)| (px.len(), w, h)), Some((1024, 16, 16)));
+        let still = (vec![7; 16 * 24 * 4], 16, 24);
+        assert_eq!(first_frame(still.clone()), Some(still), "not a column of squares: as it is");
+        assert_eq!(first_frame((Vec::new(), 0, 0)), None);
     }
 
     #[test]
