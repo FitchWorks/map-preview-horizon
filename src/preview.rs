@@ -172,6 +172,85 @@ pub fn argb(packed: u8, palette: &[u32]) -> Option<u32> {
     Some(0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0))
 }
 
+/// A map pixel's colour as RGBA8 bytes for dynamic textures; transparent for empty pixels.
+pub fn rgba(packed: u8, palette: &[u32]) -> [u8; 4] {
+    match argb(packed, palette) {
+        Some(c) => {
+            let [_, r, g, b] = c.to_be_bytes();
+            [r, g, b, 0xFF]
+        }
+        None => [0, 0, 0, 0],
+    }
+}
+
+/// Dynamic texture id for map `id` (negative ids use `n` so the identifier stays valid).
+pub fn map_texture_id(id: i32) -> String {
+    if id >= 0 {
+        format!("{ID}:map/{id}")
+    } else {
+        format!("{ID}:map/n{}", id.unsigned_abs())
+    }
+}
+
+/// Smallest `[origin, size]` rectangle of `128x128` pixels differing between `old` and `new`.
+pub fn dirty_region(old: &[u8], new: &[u8]) -> Option<([u32; 2], [u32; 2])> {
+    let total = MAP_SIZE * MAP_SIZE;
+    if new.len() < total {
+        return None;
+    }
+    if old.len() < total {
+        return Some(([0, 0], [MAP_SIZE as u32, MAP_SIZE as u32]));
+    }
+    let (mut min_x, mut min_y) = (MAP_SIZE, MAP_SIZE);
+    let (mut max_x, mut max_y) = (0usize, 0usize);
+    for y in 0..MAP_SIZE {
+        let row = y * MAP_SIZE;
+        for x in 0..MAP_SIZE {
+            let i = row + x;
+            if old[i] != new[i] {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x {
+        return None;
+    }
+    Some((
+        [min_x as u32, min_y as u32],
+        [(max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32],
+    ))
+}
+
+/// Encodes the `[origin, origin + size)` rectangle of a `128x128` map as top-to-bottom RGBA8.
+pub fn encode_rgba_region(
+    colors: &[u8],
+    palette: &[u32],
+    origin: [u32; 2],
+    size: [u32; 2],
+) -> Vec<u8> {
+    let [ox, oy] = [origin[0] as usize, origin[1] as usize];
+    let [w, h] = [size[0] as usize, size[1] as usize];
+    if colors.len() < MAP_SIZE * MAP_SIZE
+        || w == 0
+        || h == 0
+        || ox.checked_add(w).is_none_or(|e| e > MAP_SIZE)
+        || oy.checked_add(h).is_none_or(|e| e > MAP_SIZE)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in oy..oy + h {
+        let row = y * MAP_SIZE;
+        for x in ox..ox + w {
+            out.extend_from_slice(&rgba(colors[row + x], palette));
+        }
+    }
+    out
+}
+
 /// One filled rectangle: `[x, y, w, h]` in GUI pixels, and its ARGB colour.
 pub type Rect = ([f32; 4], u32);
 /// One filled quadrilateral: 4 corner points `[x, y]` in GUI pixels, and its ARGB colour.
@@ -493,6 +572,20 @@ fn lerp_luma_palette(palette: &[[u8; 3]], lum: f32, r_min: f32, r_max: f32) -> [
     [0, 1, 2].map(|i| (f32::from(c1[i]) + (f32::from(c2[i]) - f32::from(c1[i])) * frac).round() as u8)
 }
 
+fn grid_to_rgba(grid: &[Option<u32>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(grid.len() * 4);
+    for px in grid {
+        match px {
+            Some(c) => {
+                let [a, r, g, b] = c.to_be_bytes();
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+            None => out.extend_from_slice(&[0, 0, 0, 0]),
+        }
+    }
+    out
+}
+
 fn encode_runs(grid: &[Option<u32>], w: usize, h: usize) -> Vec<FrameRun> {
     let mut runs = Vec::new();
     for y in 0..h {
@@ -697,13 +790,8 @@ pub fn subtract_map_frame(
         .unwrap_or_default()
 }
 
-/// Builds the locked full-slot glass overlay from `block/glass`: preserves the
-/// edge-connected border and keeps only the upper-left streak smeared right by
-/// `width / 16 + 1` pixels.
-pub fn locked_full_glass(glass_rgba: &[u8], glass_size: (u32, u32)) -> Vec<FrameRun> {
-    let Some(glass) = split_glass(glass_rgba, glass_size) else {
-        return Vec::new();
-    };
+fn locked_full_grid(glass_rgba: &[u8], glass_size: (u32, u32)) -> Option<(Vec<Option<u32>>, usize, usize)> {
+    let glass = split_glass(glass_rgba, glass_size)?;
     let mut grid = glass.border_rgba;
     let smear = glass.w / 16 + 1;
     for (sx, sy, [r, g, b, a]) in glass.ul_streaks {
@@ -714,10 +802,19 @@ pub fn locked_full_glass(glass_rgba: &[u8], glass_size: (u32, u32)) -> Vec<Frame
             }
         }
     }
-    encode_runs(&grid, glass.w, glass.h)
+    Some((grid, glass.w, glass.h))
 }
 
-fn locked_grid_from(mut base: SubtractedGrid, glass: &GlassParts) -> Vec<FrameRun> {
+/// Builds the locked full-slot glass overlay from `block/glass`: preserves the
+/// edge-connected border and keeps only the upper-left streak smeared right by
+/// `width / 16 + 1` pixels.
+pub fn locked_full_glass(glass_rgba: &[u8], glass_size: (u32, u32)) -> Vec<FrameRun> {
+    locked_full_grid(glass_rgba, glass_size)
+        .map(|(grid, w, h)| encode_runs(&grid, w, h))
+        .unwrap_or_default()
+}
+
+fn locked_argb_grid(mut base: SubtractedGrid, glass: &GlassParts) -> (Vec<Option<u32>>, usize, usize) {
     let (w, h) = (base.w, base.h);
     let rim_px = (w / 16).max(1);
     let mut dist = vec![usize::MAX; w * h];
@@ -805,7 +902,12 @@ fn locked_grid_from(mut base: SubtractedGrid, glass: &GlassParts) -> Vec<FrameRu
         }
     }
 
-    encode_runs(&base.argb, w, h)
+    (base.argb, w, h)
+}
+
+fn locked_grid_from(base: SubtractedGrid, glass: &GlassParts) -> Vec<FrameRun> {
+    let (argb, w, h) = locked_argb_grid(base, glass);
+    encode_runs(&argb, w, h)
 }
 
 /// Derives the locked tilted map frame at runtime by recoloring the subtracted
@@ -873,6 +975,9 @@ struct CachedFrames {
     locked_item: Vec<FrameRun>,
     full_step: [f32; 2],
     locked_full: Vec<FrameRun>,
+    unlocked_item_rgba: Option<Sprite>,
+    locked_item_rgba: Option<Sprite>,
+    locked_full_rgba: Option<Sprite>,
 }
 
 impl CachedFrames {
@@ -885,24 +990,51 @@ impl CachedFrames {
             locked_item: Vec::new(),
             full_step: [1.0, 1.0],
             locked_full: Vec::new(),
+            unlocked_item_rgba: None,
+            locked_item_rgba: None,
+            locked_full_rgba: None,
         };
         let glass = sprites.glass.as_ref().and_then(|(px, w, h)| split_glass(px, (*w, *h)));
         if let (Some(g), Some((px, w, h))) = (&glass, &sprites.glass) {
             built.full_step = [SLOT_SIZE / g.w as f32, SLOT_SIZE / g.h as f32];
-            built.locked_full = locked_full_glass(px, (*w, *h));
+            if let Some((grid, gw, gh)) = locked_full_grid(px, (*w, *h)) {
+                built.locked_full = encode_runs(&grid, gw, gh);
+                if !built.locked_full.is_empty() {
+                    built.locked_full_rgba = Some((grid_to_rgba(&grid), gw as u32, gh as u32));
+                }
+            }
         }
         if let (Some((m_px, mw, mh)), Some((f_px, fw, fh))) = (&sprites.map, &sprites.filled)
             && let Some(grid) = subtract_map_grid(m_px, (*mw, *mh), f_px, (*fw, *fh))
         {
             built.item_step = [SLOT_SIZE / grid.w as f32, SLOT_SIZE / grid.h as f32];
             built.unlocked_item = encode_runs(&grid.argb, grid.w, grid.h);
-            built.locked_item = match &glass {
-                Some(g) => locked_grid_from(grid, g),
-                None => built.unlocked_item.clone(),
-            };
+            if !built.unlocked_item.is_empty() {
+                built.unlocked_item_rgba =
+                    Some((grid_to_rgba(&grid.argb), grid.w as u32, grid.h as u32));
+            }
+            if let Some(g) = &glass {
+                let (locked_grid, lw, lh) = locked_argb_grid(grid, g);
+                built.locked_item = encode_runs(&locked_grid, lw, lh);
+                if !built.locked_item.is_empty() {
+                    built.locked_item_rgba =
+                        Some((grid_to_rgba(&locked_grid), lw as u32, lh as u32));
+                }
+            } else {
+                built.locked_item = built.unlocked_item.clone();
+                built.locked_item_rgba = built.unlocked_item_rgba.clone();
+            }
         }
         built
     }
+}
+
+/// Dynamic GPU texture operation to apply on the next `&mut dyn ClientHost` hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MapTexAction {
+    Create { id: i32, rgba: Vec<u8> },
+    UpdateRegion { id: i32, origin: [u32; 2], size: [u32; 2], rgba: Vec<u8> },
+    Free { id: i32 },
 }
 
 /// A map's picture as the client has it.
@@ -933,7 +1065,15 @@ struct State {
     slot_cache: HashMap<(i32, u8), CachedSlot>,
     /// The maps drawn since the last tick, which reads their pictures again.
     wanted: HashSet<i32>,
+    /// Map ids that currently have a live standalone GPU dynamic texture.
+    uploaded_maps: HashSet<i32>,
+    /// Maps cached synchronously during draw hooks that still need GPU upload next tick.
+    pending_uploads: HashSet<i32>,
     frames: Option<CachedFrames>,
+    /// Uploaded sizes of `[frame, frame_locked, glass_locked]` overlay dynamic textures.
+    uploaded_overlays: [Option<[f32; 2]>; 3],
+    /// True after `set_sprites` until the next `client_tick_post` uploads the overlays.
+    overlays_dirty: bool,
     /// The map background's size in its own pixels.
     checker: Option<[f32; 2]>,
 }
@@ -977,7 +1117,77 @@ pub fn take_wanted() -> Vec<i32> {
 /// The pictures just read from the game (`maps`), and its palette (`palette`,
 /// asked once). A map the client doesn't have (None: another world's, say) is
 /// forgotten; the others seen before are kept, so moving the cursor between
-/// map items never drops a frame.
+/// map items never drops a frame. Returns dynamic texture updates to apply.
+pub fn sync_maps(
+    palette: impl FnOnce() -> Vec<u32>,
+    maps: Vec<(i32, Option<MapPicture>)>,
+) -> Vec<MapTexAction> {
+    let palette = STATE.with_borrow(|s| s.palette.is_empty()).then(palette);
+    STATE.with_borrow_mut(|s| {
+        if let Some(palette) = palette {
+            s.palette = palette;
+        }
+        let mut actions = Vec::new();
+        if s.maps.len() > 512 {
+            let keep: HashSet<i32> = maps.iter().map(|(id, _)| *id).collect();
+            s.maps.retain(|id, _| keep.contains(id));
+            s.slot_cache.retain(|(id, _), _| keep.contains(id));
+            s.pending_uploads.retain(|id| keep.contains(id));
+            let evicted: Vec<i32> = s.uploaded_maps.iter().copied().filter(|id| !keep.contains(id)).collect();
+            for id in evicted {
+                s.uploaded_maps.remove(&id);
+                actions.push(MapTexAction::Free { id });
+            }
+        }
+        let full = [MAP_SIZE as u32, MAP_SIZE as u32];
+        let mut handled = HashSet::with_capacity(maps.len());
+        for (id, pic) in maps {
+            handled.insert(id);
+            s.pending_uploads.remove(&id);
+            let Some(pic) = pic else {
+                s.maps.remove(&id);
+                s.slot_cache.retain(|&(cid, _), _| cid != id);
+                if s.uploaded_maps.remove(&id) {
+                    actions.push(MapTexAction::Free { id });
+                }
+                continue;
+            };
+            let prev_colors = s.maps.get(&id).map(|old| old.colors.as_slice());
+            let changed = prev_colors.is_none_or(|old| old != pic.colors.as_slice());
+            if changed {
+                s.slot_cache.retain(|&(cid, _), _| cid != id);
+            }
+            if pic.colors.len() >= MAP_SIZE * MAP_SIZE {
+                if !s.uploaded_maps.contains(&id) {
+                    let rgba = encode_rgba_region(&pic.colors, &s.palette, [0, 0], full);
+                    actions.push(MapTexAction::Create { id, rgba });
+                } else if let Some(old) = prev_colors
+                    && let Some((origin, size)) = dirty_region(old, &pic.colors)
+                {
+                    let rgba = encode_rgba_region(&pic.colors, &s.palette, origin, size);
+                    actions.push(MapTexAction::UpdateRegion { id, origin, size, rgba });
+                }
+            }
+            s.maps.insert(id, pic);
+        }
+        let pending: Vec<i32> = s.pending_uploads.drain().collect();
+        for id in pending {
+            if handled.contains(&id) || s.uploaded_maps.contains(&id) {
+                continue;
+            }
+            if let Some(pic) = s.maps.get(&id)
+                && pic.colors.len() >= MAP_SIZE * MAP_SIZE
+            {
+                let rgba = encode_rgba_region(&pic.colors, &s.palette, [0, 0], full);
+                actions.push(MapTexAction::Create { id, rgba });
+            }
+        }
+        actions
+    })
+}
+
+/// Caches map pictures synchronously without running GPU uploads yet (the next
+/// tick flushes any pending dynamic texture creates).
 pub fn set_maps(palette: impl FnOnce() -> Vec<u32>, maps: Vec<(i32, Option<MapPicture>)>) {
     let palette = STATE.with_borrow(|s| s.palette.is_empty()).then(palette);
     STATE.with_borrow_mut(|s| {
@@ -988,20 +1198,50 @@ pub fn set_maps(palette: impl FnOnce() -> Vec<u32>, maps: Vec<(i32, Option<MapPi
             let keep: HashSet<i32> = maps.iter().map(|(id, _)| *id).collect();
             s.maps.retain(|id, _| keep.contains(id));
             s.slot_cache.retain(|(id, _), _| keep.contains(id));
+            s.pending_uploads.retain(|id| keep.contains(id));
         }
         for (id, pic) in maps {
             let Some(pic) = pic else {
                 s.maps.remove(&id);
                 s.slot_cache.retain(|&(cid, _), _| cid != id);
+                s.pending_uploads.remove(&id);
                 continue;
             };
             let changed = s.maps.get(&id).is_none_or(|old| old.colors != pic.colors);
             if changed {
                 s.slot_cache.retain(|&(cid, _), _| cid != id);
             }
+            if !s.uploaded_maps.contains(&id) && pic.colors.len() >= MAP_SIZE * MAP_SIZE {
+                s.pending_uploads.insert(id);
+            }
             s.maps.insert(id, pic);
         }
     });
+}
+
+/// Records that map `id`'s standalone dynamic texture is live on the GPU.
+pub fn mark_map_uploaded(id: i32) {
+    STATE.with_borrow_mut(|s| {
+        s.uploaded_maps.insert(id);
+        s.pending_uploads.remove(&id);
+    });
+}
+
+/// Whether map `id` has a live standalone dynamic texture ready for `DrawContext::sprite`.
+pub fn has_map_texture(id: i32) -> bool {
+    STATE.with_borrow(|s| s.uploaded_maps.contains(&id))
+}
+
+/// Drops all cached map state on disconnect and returns live texture ids to free.
+pub fn clear_maps() -> Vec<i32> {
+    STATE.with_borrow_mut(|s| {
+        s.maps.clear();
+        s.slot_cache.clear();
+        s.wanted.clear();
+        s.pending_uploads.clear();
+        s.claimed = None;
+        s.uploaded_maps.drain().collect()
+    })
 }
 
 /// Draws a cached tilted slot picture at `at` (rebuilding only if map colors
@@ -1075,7 +1315,55 @@ pub fn with_map<R>(id: i32, f: impl FnOnce(&MapPicture, &[u32]) -> R) -> Option<
 /// New textures (the resource packs changed): the frames are made again.
 pub fn set_sprites(sprites: &FrameSprites) {
     let frames = CachedFrames::build(sprites);
-    STATE.with_borrow_mut(|s| s.frames = Some(frames));
+    STATE.with_borrow_mut(|s| {
+        s.frames = Some(frames);
+        s.overlays_dirty = true;
+    });
+}
+
+/// Returns the derived RGBA8 buffers once after `set_sprites` so `client_tick_post`
+/// uploads them outside the resource-reload phase.
+pub fn take_dirty_overlays() -> Option<[Option<Sprite>; 3]> {
+    STATE.with_borrow_mut(|s| {
+        if !s.overlays_dirty {
+            return None;
+        }
+        s.overlays_dirty = false;
+        Some(match s.frames.as_ref() {
+            Some(cached) => [
+                cached.unlocked_item_rgba.clone(),
+                cached.locked_item_rgba.clone(),
+                cached.locked_full_rgba.clone(),
+            ],
+            None => [None, None, None],
+        })
+    })
+}
+
+/// The derived RGBA8 buffers for `[frame, frame_locked, glass_locked]`.
+pub fn overlay_sprites() -> [Option<Sprite>; 3] {
+    STATE.with_borrow(|s| match s.frames.as_ref() {
+        Some(cached) => [
+            cached.unlocked_item_rgba.clone(),
+            cached.locked_item_rgba.clone(),
+            cached.locked_full_rgba.clone(),
+        ],
+        None => [None, None, None],
+    })
+}
+
+/// Records the uploaded size of overlay texture slot `0..3` (`None` if freed/absent).
+pub fn set_overlay_uploaded(slot: usize, size: Option<[f32; 2]>) {
+    STATE.with_borrow_mut(|s| {
+        if let Some(entry) = s.uploaded_overlays.get_mut(slot) {
+            *entry = size;
+        }
+    });
+}
+
+/// The uploaded size of overlay texture slot `0..3`, if live on the GPU.
+pub fn overlay_texture_size(slot: usize) -> Option<[f32; 2]> {
+    STATE.with_borrow(|s| s.uploaded_overlays.get(slot).copied().flatten())
 }
 
 /// The map background's size in its own pixels, None without one.
@@ -1349,6 +1637,17 @@ mod tests {
         set_sprites(&sprites);
         set_checker(Some([64.0, 64.0]));
         assert_eq!(checker_size(), Some([64.0, 64.0]));
+        let overlays = take_dirty_overlays().expect("set_sprites marks overlays dirty");
+        assert!(take_dirty_overlays().is_none(), "dirty flag clears after take");
+        assert_eq!(overlays[0].as_ref().map(|(_, w, h)| (*w, *h)), Some((16, 16)));
+        assert_eq!(overlays[1].as_ref().map(|(_, w, h)| (*w, *h)), Some((16, 16)));
+        assert_eq!(overlays[2].as_ref().map(|(_, w, h)| (*w, *h)), Some((16, 16)));
+        assert_eq!(overlays[0].as_ref().map(|(px, _, _)| px.len()), Some(16 * 16 * 4));
+        assert_eq!(overlay_sprites()[0].as_ref().map(|(_, w, h)| (*w, *h)), Some((16, 16)));
+        set_overlay_uploaded(0, Some([16.0, 16.0]));
+        assert_eq!(overlay_texture_size(0), Some([16.0, 16.0]));
+        set_overlay_uploaded(0, None);
+        assert_eq!(overlay_texture_size(0), None);
         let (item_rects, full_rects) = slot_overlays([10.0, 20.0], true);
         assert!(!item_rects.is_empty());
         assert!(!full_rects.is_empty());
@@ -1377,6 +1676,82 @@ mod tests {
         assert_eq!(with_map(3, |_, p| p.len()), Some(2), "cached map retained across frames");
         set_maps(Vec::new, vec![(3, None)]);
         assert!(with_map(3, |_, _| ()).is_none(), "a map the client no longer has is forgotten");
+    }
+
+    #[test]
+    fn dynamic_texture_encoding_and_diff_lifecycle() {
+        assert_eq!(map_texture_id(0), "map_preview:map/0");
+        assert_eq!(map_texture_id(42), "map_preview:map/42");
+        assert_eq!(map_texture_id(-5), "map_preview:map/n5");
+
+        assert_eq!(rgba(0, &PALETTE), [0, 0, 0, 0]);
+        assert_eq!(rgba(1 << 2 | 2, &PALETTE), [0x7F, 0xB2, 0x38, 0xFF]);
+        assert_eq!(rgba(9 << 2, &PALETTE), [0, 0, 0, 0]);
+
+        let base = map(|_, _| 1 << 2 | 2);
+        assert_eq!(dirty_region(&base, &base), None);
+        assert_eq!(dirty_region(&[], &base), Some(([0, 0], [128, 128])));
+
+        let mut updated = base.clone();
+        updated[10 * MAP_SIZE + 5] = 2 << 2 | 2;
+        updated[14 * MAP_SIZE + 8] = 0;
+        assert_eq!(dirty_region(&base, &updated), Some(([5, 10], [4, 5])));
+
+        let sub = encode_rgba_region(&updated, &PALETTE, [5, 10], [4, 5]);
+        assert_eq!(sub.len(), 4 * 5 * 4);
+        assert_eq!(&sub[0..4], &[0x40, 0x40, 0xFF, 0xFF]);
+        assert_eq!(&sub[((4 * 4) + 3) * 4..((4 * 4) + 4) * 4], &[0, 0, 0, 0]);
+
+        // Ensure clear_maps starts clean before exercising sync_maps actions.
+        let _ = clear_maps();
+        let actions = sync_maps(
+            || PALETTE.to_vec(),
+            vec![(101, Some(MapPicture { colors: base.clone(), locked: false }))],
+        );
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            MapTexAction::Create { id, rgba } => {
+                assert_eq!(*id, 101);
+                assert_eq!(rgba.len(), MAP_SIZE * MAP_SIZE * 4);
+            }
+            other => panic!("expected Create, got {other:?}"),
+        }
+        assert!(!has_map_texture(101));
+        mark_map_uploaded(101);
+        assert!(has_map_texture(101));
+
+        // No change -> no upload action.
+        assert!(
+            sync_maps(Vec::new, vec![(101, Some(MapPicture { colors: base, locked: false }))])
+                .is_empty()
+        );
+
+        // Single dirty patch -> UpdateRegion only.
+        let diff_actions =
+            sync_maps(Vec::new, vec![(101, Some(MapPicture { colors: updated, locked: true }))]);
+        assert_eq!(
+            diff_actions,
+            vec![MapTexAction::UpdateRegion {
+                id: 101,
+                origin: [5, 10],
+                size: [4, 5],
+                rgba: sub,
+            }]
+        );
+
+        // Disconnect clears state and lists live textures to free.
+        assert_eq!(clear_maps(), vec![101]);
+        assert!(!has_map_texture(101));
+        assert!(with_map(101, |_, _| ()).is_none());
+
+        // Map disappearing from client emits Free when uploaded.
+        let _ = sync_maps(
+            || PALETTE.to_vec(),
+            vec![(102, Some(MapPicture { colors: map(|_, _| 0), locked: false }))],
+        );
+        mark_map_uploaded(102);
+        assert_eq!(sync_maps(Vec::new, vec![(102, None)]), vec![MapTexAction::Free { id: 102 }]);
+        assert!(!has_map_texture(102));
     }
 
     #[test]

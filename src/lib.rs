@@ -3,9 +3,10 @@
 //! the textures the slot's frame is cut from are all read through the API, so
 //! the mod patches nothing in the game.
 use mod_api::{
-    self, ClientHost, ClientTickPostEvent, Hooks, Identifier, ItemDecorationsEvent, ItemPart,
-    ItemStack, PackType, Registrar, RegistrationContext, SettingChangedEvent, SettingSpec, Tag, Text,
-    TextureAtlas, TextureAtlasStitchedEvent, TooltipComponentDrawEvent, TooltipComponentEvent,
+    self, ClientHost, ClientPlayerLoggingOutEvent, ClientTickPostEvent, DynamicTextureError, Hooks,
+    Identifier, ItemDecorationsEvent, ItemPart, ItemStack, PackType, Registrar,
+    RegistrationContext, SettingChangedEvent, SettingSpec, Tag, Text, TextureAtlas,
+    TextureAtlasStitchedEvent, TooltipComponentDrawEvent, TooltipComponentEvent,
 };
 
 mod png;
@@ -63,6 +64,73 @@ fn texture(host: &dyn ClientHost, name: &str) -> Option<m::Sprite> {
 
 /// The map background behind a tooltip's picture.
 const CHECKER: &str = "map/map_background_checkerboard";
+const OVERLAY_FRAME: &str = "map_preview:overlay/frame";
+const OVERLAY_FRAME_LOCKED: &str = "map_preview:overlay/frame_locked";
+const OVERLAY_GLASS_LOCKED: &str = "map_preview:overlay/glass_locked";
+const OVERLAY_IDS: [&str; 3] = [OVERLAY_FRAME, OVERLAY_FRAME_LOCKED, OVERLAY_GLASS_LOCKED];
+
+/// Uploads or updates one derived slot overlay dynamic texture (`0..3`).
+fn upload_overlay(host: &mut dyn ClientHost, slot: usize, sprite: Option<m::Sprite>) {
+    let Ok(id) = Identifier::parse(OVERLAY_IDS[slot]) else {
+        return;
+    };
+    let Some((rgba, w, h)) = sprite else {
+        if m::overlay_texture_size(slot).is_some() {
+            let _ = host.free_dynamic_texture(&id);
+        }
+        m::set_overlay_uploaded(slot, None);
+        return;
+    };
+    let result = match host.update_dynamic_texture(&id, w, h, &rgba) {
+        Err(DynamicTextureError::Unknown) => host.create_dynamic_texture(&id, w, h, &rgba),
+        other => other,
+    };
+    m::set_overlay_uploaded(slot, result.is_ok().then_some([w as f32, h as f32]));
+}
+
+/// Applies one dynamic texture mutation produced by `m::sync_maps`.
+fn apply_map_action(host: &mut dyn ClientHost, action: m::MapTexAction) {
+    let side = m::MAP_SIZE as u32;
+    match action {
+        m::MapTexAction::Create { id, rgba } => {
+            let Ok(tex_id) = Identifier::parse(&m::map_texture_id(id)) else {
+                return;
+            };
+            let result = match host.create_dynamic_texture(&tex_id, side, side, &rgba) {
+                Err(DynamicTextureError::NameTaken) => {
+                    host.update_dynamic_texture(&tex_id, side, side, &rgba)
+                }
+                other => other,
+            };
+            if result.is_ok() {
+                m::mark_map_uploaded(id);
+            }
+        }
+        m::MapTexAction::UpdateRegion { id, origin, size, rgba } => {
+            let Ok(tex_id) = Identifier::parse(&m::map_texture_id(id)) else {
+                return;
+            };
+            match host.update_dynamic_texture_region(&tex_id, origin, size, &rgba) {
+                Ok(()) => {}
+                Err(DynamicTextureError::Unknown) => {
+                    if let Some(full) = m::with_map(id, |map, palette| {
+                        m::encode_rgba_region(&map.colors, palette, [0, 0], [side, side])
+                    }) && !full.is_empty()
+                        && host.create_dynamic_texture(&tex_id, side, side, &full).is_ok()
+                    {
+                        m::mark_map_uploaded(id);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        m::MapTexAction::Free { id } => {
+            if let Ok(tex_id) = Identifier::parse(&m::map_texture_id(id)) {
+                let _ = host.free_dynamic_texture(&tex_id);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct MapPreview;
@@ -90,13 +158,33 @@ impl Hooks for MapPreview {
         m::set_settings(read(&*host));
     }
 
-    /// Each tick, the title screen too: the settings, and the pictures of the
-    /// maps drawn since the last one (a map being explored fills in).
+    /// Each tick, the title screen too: the settings, any newly derived slot
+    /// overlays, and the pictures/GPU textures of maps drawn since the last tick
+    /// (a map being explored uploads only its changed region).
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         m::set_settings(read(&*host));
+        if let Some(overlays) = m::take_dirty_overlays() {
+            for (slot, sprite) in overlays.into_iter().enumerate() {
+                upload_overlay(host, slot, sprite);
+            }
+        }
         let maps: Vec<_> = m::take_wanted().into_iter().map(|id| (id, picture(&*host, id))).collect();
-        if !maps.is_empty() {
-            m::set_maps(|| host.map_palette(), maps);
+        let actions = m::sync_maps(|| host.map_palette(), maps);
+        for action in actions {
+            apply_map_action(host, action);
+        }
+    }
+
+    /// Release cached maps and their standalone GPU textures when leaving a world.
+    fn client_player_logging_out(
+        &self,
+        host: &mut dyn ClientHost,
+        _: &mut ClientPlayerLoggingOutEvent,
+    ) {
+        for id in m::clear_maps() {
+            if let Ok(tex_id) = Identifier::parse(&m::map_texture_id(id)) {
+                let _ = host.free_dynamic_texture(&tex_id);
+            }
         }
     }
 
@@ -169,6 +257,13 @@ impl ItemPart for FilledMap {
                 }
                 (top, side)
             };
+            let full = m::MAP_SIZE as f32;
+            let dst = [map_at[0], map_at[1], map_side, map_side];
+            if m::has_map_texture(id)
+                && draw.sprite(&m::map_texture_id(id), [0.0, 0.0, full, full], dst, None)
+            {
+                return;
+            }
             let cells = (map_side.round() as usize).min(m::MAP_SIZE);
             for (rect, argb) in m::picture(&map.colors, palette, map_at, map_side, cells) {
                 draw.fill(rect, argb);
@@ -195,30 +290,68 @@ impl ItemPart for FilledMap {
         let glass = settings.get(m::o::LOCKED_GLASS) == 1;
         let drawn = m::with_map(id, |map, _| map.locked).map(|map_locked| {
             let locked = glass && (map_locked || locking(event.stack));
-            let (item_rects, full_rects) = if style == 2 || locked {
+            let item_slot = usize::from(locked);
+            let item_tex_size = (style == 2).then(|| m::overlay_texture_size(item_slot)).flatten();
+            let glass_tex_size = locked.then(|| m::overlay_texture_size(2)).flatten();
+            let need_fallback = (style == 2 && item_tex_size.is_none())
+                || (style != 2 && locked && glass_tex_size.is_none());
+            let (item_rects, full_rects) = if need_fallback {
                 m::slot_overlays([x, y], locked)
             } else {
                 (Vec::new(), Vec::new())
             };
-            if style == 2 && !item_rects.is_empty() {
+            let dst = [x, y, m::SLOT_SIZE, m::SLOT_SIZE];
+            if style == 2 && (item_tex_size.is_some() || !item_rects.is_empty()) {
                 let (paper, paper_color) = m::tilted_paper_quad([x, y]);
                 draw.quad(paper, paper_color);
                 let cells = if high_res { m::SLOT_HIGH_CELLS } else { 13 };
                 m::with_tilted_slot(id, [x, y], cells, |quad, argb| {
                     draw.quad(quad, argb);
                 });
-                for (rect, argb) in item_rects {
-                    draw.fill(rect, argb);
+                let drew_overlay = item_tex_size.is_some_and(|[w, h]| {
+                    draw.sprite(OVERLAY_IDS[item_slot], [0.0, 0.0, w, h], dst, None)
+                });
+                if !drew_overlay {
+                    for (rect, argb) in item_rects {
+                        draw.fill(rect, argb);
+                    }
                 }
             } else {
                 // "As map item" falls back to the full slot until the map's textures are in.
                 let edged = style != 0;
                 let paper = settings.get(m::o::PAPER) != 0;
-                m::with_flat_slot(id, [x, y], edged, paper, high_res, |rect, argb| {
-                    draw.fill(rect, argb);
-                });
-                for (rect, argb) in full_rects {
-                    draw.fill(rect, argb);
+                let full = m::MAP_SIZE as f32;
+                let drew_tex = high_res && m::has_map_texture(id) && {
+                    let (inner, side) = if edged {
+                        draw.fill(dst, m::PAPER_EDGE);
+                        ([x + 1.0, y + 1.0], m::SLOT_SIZE - 2.0)
+                    } else {
+                        ([x, y], m::SLOT_SIZE)
+                    };
+                    if paper || edged {
+                        draw.fill([inner[0], inner[1], side, side], m::PAPER);
+                    }
+                    draw.sprite(
+                        &m::map_texture_id(id),
+                        [0.0, 0.0, full, full],
+                        [inner[0], inner[1], side, side],
+                        None,
+                    )
+                };
+                if !drew_tex {
+                    m::with_flat_slot(id, [x, y], edged, paper, high_res, |rect, argb| {
+                        draw.fill(rect, argb);
+                    });
+                }
+                if locked {
+                    let drew_glass = glass_tex_size.is_some_and(|[w, h]| {
+                        draw.sprite(OVERLAY_GLASS_LOCKED, [0.0, 0.0, w, h], dst, None)
+                    });
+                    if !drew_glass {
+                        for (rect, argb) in full_rects {
+                            draw.fill(rect, argb);
+                        }
+                    }
                 }
             }
         });
