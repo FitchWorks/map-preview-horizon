@@ -1067,6 +1067,8 @@ struct State {
     wanted: HashSet<i32>,
     /// Map ids that currently have a live standalone GPU dynamic texture.
     uploaded_maps: HashSet<i32>,
+    /// Last `ClientHost::map_revision` observed for each cached map.
+    revisions: HashMap<i32, u64>,
     /// Maps cached synchronously during draw hooks that still need GPU upload next tick.
     pending_uploads: HashSet<i32>,
     frames: Option<CachedFrames>,
@@ -1115,12 +1117,15 @@ pub fn take_wanted() -> Vec<i32> {
 }
 
 /// The pictures just read from the game (`maps`), and its palette (`palette`,
-/// asked once). A map the client doesn't have (None: another world's, say) is
-/// forgotten; the others seen before are kept, so moving the cursor between
-/// map items never drops a frame. Returns dynamic texture updates to apply.
+/// asked once). `unchanged` lists wanted maps whose `map_revision` matched the
+/// cached uploaded revision so `map_data` was skipped this tick. A map the client
+/// doesn't have (None: another world's, say) is forgotten; the others seen before
+/// are kept, so moving the cursor between map items never drops a frame. Returns
+/// dynamic texture updates to apply.
 pub fn sync_maps(
     palette: impl FnOnce() -> Vec<u32>,
-    maps: Vec<(i32, Option<MapPicture>)>,
+    maps: Vec<(i32, Option<u64>, Option<MapPicture>)>,
+    unchanged: &[i32],
 ) -> Vec<MapTexAction> {
     let palette = STATE.with_borrow(|s| s.palette.is_empty()).then(palette);
     STATE.with_borrow_mut(|s| {
@@ -1129,8 +1134,10 @@ pub fn sync_maps(
         }
         let mut actions = Vec::new();
         if s.maps.len() > 512 {
-            let keep: HashSet<i32> = maps.iter().map(|(id, _)| *id).collect();
+            let mut keep: HashSet<i32> = maps.iter().map(|(id, _, _)| *id).collect();
+            keep.extend(unchanged.iter().copied());
             s.maps.retain(|id, _| keep.contains(id));
+            s.revisions.retain(|id, _| keep.contains(id));
             s.slot_cache.retain(|(id, _), _| keep.contains(id));
             s.pending_uploads.retain(|id| keep.contains(id));
             let evicted: Vec<i32> = s.uploaded_maps.iter().copied().filter(|id| !keep.contains(id)).collect();
@@ -1141,11 +1148,12 @@ pub fn sync_maps(
         }
         let full = [MAP_SIZE as u32, MAP_SIZE as u32];
         let mut handled = HashSet::with_capacity(maps.len());
-        for (id, pic) in maps {
+        for (id, rev, pic) in maps {
             handled.insert(id);
             s.pending_uploads.remove(&id);
             let Some(pic) = pic else {
                 s.maps.remove(&id);
+                s.revisions.remove(&id);
                 s.slot_cache.retain(|&(cid, _), _| cid != id);
                 if s.uploaded_maps.remove(&id) {
                     actions.push(MapTexAction::Free { id });
@@ -1167,6 +1175,11 @@ pub fn sync_maps(
                     let rgba = encode_rgba_region(&pic.colors, &s.palette, origin, size);
                     actions.push(MapTexAction::UpdateRegion { id, origin, size, rgba });
                 }
+            }
+            if let Some(r) = rev {
+                s.revisions.insert(id, r);
+            } else {
+                s.revisions.remove(&id);
             }
             s.maps.insert(id, pic);
         }
@@ -1222,6 +1235,19 @@ pub fn mark_map_uploaded(id: i32) {
     });
 }
 
+/// Records the `ClientHost::map_revision` for a map cached via `set_maps`.
+pub fn set_map_revision(id: i32, rev: u64) {
+    STATE.with_borrow_mut(|s| {
+        s.revisions.insert(id, rev);
+    });
+}
+
+/// Whether map `id` is already uploaded on the GPU at revision `rev`, so
+/// `client_tick_post` can skip cloning `map_data(id)`.
+pub fn map_is_current(id: i32, rev: u64) -> bool {
+    STATE.with_borrow(|s| s.uploaded_maps.contains(&id) && s.revisions.get(&id) == Some(&rev))
+}
+
 /// Whether map `id` has a live standalone dynamic texture ready for `DrawContext::sprite`.
 pub fn has_map_texture(id: i32) -> bool {
     STATE.with_borrow(|s| s.uploaded_maps.contains(&id))
@@ -1231,6 +1257,7 @@ pub fn has_map_texture(id: i32) -> bool {
 pub fn clear_maps() -> Vec<i32> {
     STATE.with_borrow_mut(|s| {
         s.maps.clear();
+        s.revisions.clear();
         s.slot_cache.clear();
         s.wanted.clear();
         s.pending_uploads.clear();
@@ -1701,7 +1728,8 @@ mod tests {
         let _ = clear_maps();
         let actions = sync_maps(
             || PALETTE.to_vec(),
-            vec![(101, Some(MapPicture { colors: base.clone(), locked: false }))],
+            vec![(101, Some(1), Some(MapPicture { colors: base.clone(), locked: false }))],
+            &[],
         );
         assert_eq!(actions.len(), 1);
         match &actions[0] {
@@ -1712,18 +1740,28 @@ mod tests {
             other => panic!("expected Create, got {other:?}"),
         }
         assert!(!has_map_texture(101));
+        assert!(!map_is_current(101, 1));
         mark_map_uploaded(101);
         assert!(has_map_texture(101));
+        assert!(map_is_current(101, 1));
+        assert!(!map_is_current(101, 2));
 
         // No change -> no upload action.
         assert!(
-            sync_maps(Vec::new, vec![(101, Some(MapPicture { colors: base, locked: false }))])
-                .is_empty()
+            sync_maps(
+                Vec::new,
+                vec![(101, Some(1), Some(MapPicture { colors: base, locked: false }))],
+                &[],
+            )
+            .is_empty()
         );
 
         // Single dirty patch -> UpdateRegion only.
-        let diff_actions =
-            sync_maps(Vec::new, vec![(101, Some(MapPicture { colors: updated, locked: true }))]);
+        let diff_actions = sync_maps(
+            Vec::new,
+            vec![(101, Some(2), Some(MapPicture { colors: updated, locked: true }))],
+            &[],
+        );
         assert_eq!(
             diff_actions,
             vec![MapTexAction::UpdateRegion {
@@ -1733,41 +1771,63 @@ mod tests {
                 rgba: sub,
             }]
         );
+        assert!(!map_is_current(101, 1));
+        assert!(map_is_current(101, 2));
 
         // Disconnect clears state and lists live textures to free.
         assert_eq!(clear_maps(), vec![101]);
         assert!(!has_map_texture(101));
+        assert!(!map_is_current(101, 2));
         assert!(with_map(101, |_, _| ()).is_none());
 
         // Map disappearing from client emits Free when uploaded.
         let _ = sync_maps(
             || PALETTE.to_vec(),
-            vec![(102, Some(MapPicture { colors: map(|_, _| 0), locked: false }))],
+            vec![(102, Some(7), Some(MapPicture { colors: map(|_, _| 0), locked: false }))],
+            &[],
         );
         mark_map_uploaded(102);
-        assert_eq!(sync_maps(Vec::new, vec![(102, None)]), vec![MapTexAction::Free { id: 102 }]);
+        assert!(map_is_current(102, 7));
+        assert_eq!(
+            sync_maps(Vec::new, vec![(102, None, None)], &[]),
+            vec![MapTexAction::Free { id: 102 }]
+        );
         assert!(!has_map_texture(102));
+        assert!(!map_is_current(102, 7));
     }
 
     #[test]
     fn evicted_maps_free_their_textures_and_upload_again() {
         let pic = |c: u8| Some(MapPicture { colors: map(|_, _| c), locked: false });
         let _ = clear_maps();
-        for action in sync_maps(|| PALETTE.to_vec(), (1..=512).map(|id| (id, pic(6))).collect()) {
+        for action in sync_maps(
+            || PALETTE.to_vec(),
+            (1..=512).map(|id| (id, Some(1), pic(6))).collect(),
+            &[],
+        ) {
             if let MapTexAction::Create { id, .. } = action {
                 mark_map_uploaded(id);
             }
         }
-        // Two new maps drawn in one frame go past the limit; the tick evicts the rest.
+        // Two new maps drawn in one frame go past the limit; the tick evicts the rest
+        // except unchanged wanted maps.
         set_maps(Vec::new, vec![(1001, pic(6))]);
         set_maps(Vec::new, vec![(1002, pic(6))]);
-        let actions = sync_maps(Vec::new, vec![(1001, pic(6)), (1002, pic(6))]);
+        let actions = sync_maps(
+            Vec::new,
+            vec![(1001, Some(1), pic(6)), (1002, Some(1), pic(6))],
+            &[2],
+        );
         let freed = actions.iter().filter(|a| matches!(a, MapTexAction::Free { .. })).count();
-        assert_eq!(freed, 512);
+        assert_eq!(freed, 511);
         assert!(!has_map_texture(1));
+        assert!(!map_is_current(1, 1));
+        assert!(has_map_texture(2));
+        assert!(map_is_current(2, 1));
         // Map 1 changed meanwhile: drawn again, its new picture is uploaded.
         set_maps(Vec::new, vec![(1, pic(10))]);
-        let actions = sync_maps(Vec::new, vec![(1, pic(10))]);
+        set_map_revision(1, 2);
+        let actions = sync_maps(Vec::new, vec![(1, Some(2), pic(10))], &[]);
         assert!(matches!(actions[..], [MapTexAction::Create { id: 1, .. }]));
         let _ = clear_maps();
     }

@@ -3,10 +3,11 @@
 //! the textures the slot's frame is cut from are all read through the API, so
 //! the mod patches nothing in the game.
 use mod_api::{
-    self, ClientHost, ClientPlayerLoggingOutEvent, ClientTickPostEvent, DynamicTextureError, Hooks,
-    Identifier, ItemDecorationsEvent, ItemPart, ItemStack, PackType, Registrar,
-    RegistrationContext, SettingChangedEvent, SettingSpec, Tag, Text, TextureAtlas,
-    TextureAtlasStitchedEvent, TooltipComponentDrawEvent, TooltipComponentEvent,
+    self, ClientHost, ClientPlayerLoggingOutEvent, ClientTickPostEvent, DynamicTextureAddress,
+    DynamicTextureError, DynamicTextureFilter, DynamicTextureSampler, Hooks, Identifier,
+    ItemDecorationsEvent, ItemPart, ItemStack, PackType, Registrar, RegistrationContext,
+    SettingChangedEvent, SettingSpec, Tag, Text, TextureAtlas, TextureAtlasStitchedEvent,
+    TooltipComponentDrawEvent, TooltipComponentEvent,
 };
 
 mod png;
@@ -53,8 +54,18 @@ fn want(host: &dyn ClientHost, id: i32) {
         && let Some(map) = picture(host, id)
     {
         m::set_maps(|| host.map_palette(), vec![(id, Some(map))]);
+        if let Some(rev) = host.map_revision(id) {
+            m::set_map_revision(id, rev);
+        }
     }
 }
+
+/// Crisp nearest filtering with clamp-to-edge so rotated quads never bleed across borders.
+fn map_sampler() -> DynamicTextureSampler {
+    DynamicTextureSampler::new(DynamicTextureFilter::Nearest, DynamicTextureAddress::ClampToEdge)
+}
+
+const UNIT_UV: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
 /// Texture `name` as the player's resource packs have it.
 fn texture(host: &dyn ClientHost, name: &str) -> Option<m::Sprite> {
@@ -82,7 +93,9 @@ fn upload_overlay(host: &mut dyn ClientHost, slot: usize, sprite: Option<m::Spri
         return;
     };
     let result = match host.update_dynamic_texture(&id, w, h, &rgba) {
-        Err(DynamicTextureError::Unknown) => host.create_dynamic_texture(&id, w, h, &rgba),
+        Err(DynamicTextureError::Unknown) => {
+            host.create_dynamic_texture_with(&id, w, h, &rgba, map_sampler())
+        }
         other => other,
     };
     m::set_overlay_uploaded(slot, result.is_ok().then_some([w as f32, h as f32]));
@@ -96,7 +109,7 @@ fn apply_map_action(host: &mut dyn ClientHost, action: m::MapTexAction) {
             let Ok(tex_id) = Identifier::parse(&m::map_texture_id(id)) else {
                 return;
             };
-            let result = match host.create_dynamic_texture(&tex_id, side, side, &rgba) {
+            let result = match host.create_dynamic_texture_with(&tex_id, side, side, &rgba, map_sampler()) {
                 Err(DynamicTextureError::NameTaken) => {
                     host.update_dynamic_texture(&tex_id, side, side, &rgba)
                 }
@@ -116,7 +129,9 @@ fn apply_map_action(host: &mut dyn ClientHost, action: m::MapTexAction) {
                     if let Some(full) = m::with_map(id, |map, palette| {
                         m::encode_rgba_region(&map.colors, palette, [0, 0], [side, side])
                     }) && !full.is_empty()
-                        && host.create_dynamic_texture(&tex_id, side, side, &full).is_ok()
+                        && host
+                            .create_dynamic_texture_with(&tex_id, side, side, &full, map_sampler())
+                            .is_ok()
                     {
                         m::mark_map_uploaded(id);
                     }
@@ -168,8 +183,19 @@ impl Hooks for MapPreview {
                 upload_overlay(host, slot, sprite);
             }
         }
-        let maps: Vec<_> = m::take_wanted().into_iter().map(|id| (id, picture(&*host, id))).collect();
-        let actions = m::sync_maps(|| host.map_palette(), maps);
+        let mut maps = Vec::new();
+        let mut unchanged = Vec::new();
+        for id in m::take_wanted() {
+            let rev = host.map_revision(id);
+            if rev.is_some_and(|r| m::map_is_current(id, r)) {
+                unchanged.push(id);
+            } else if rev.is_some() {
+                maps.push((id, rev, picture(&*host, id)));
+            } else {
+                maps.push((id, None, None));
+            }
+        }
+        let actions = m::sync_maps(|| host.map_palette(), maps, &unchanged);
         for action in actions {
             apply_map_action(host, action);
         }
@@ -304,10 +330,15 @@ impl ItemPart for FilledMap {
             if style == 2 && (item_tex_size.is_some() || !item_rects.is_empty()) {
                 let (paper, paper_color) = m::tilted_paper_quad([x, y]);
                 draw.quad(paper, paper_color);
-                let cells = if high_res { m::SLOT_HIGH_CELLS } else { 13 };
-                m::with_tilted_slot(id, [x, y], cells, |quad, argb| {
-                    draw.quad(quad, argb);
-                });
+                let drew_tex = high_res
+                    && m::has_map_texture(id)
+                    && draw.sprite_quad(&m::map_texture_id(id), paper, UNIT_UV, None);
+                if !drew_tex {
+                    let cells = if high_res { m::SLOT_HIGH_CELLS } else { 13 };
+                    m::with_tilted_slot(id, [x, y], cells, |quad, argb| {
+                        draw.quad(quad, argb);
+                    });
+                }
                 let drew_overlay = item_tex_size.is_some_and(|[w, h]| {
                     draw.sprite(OVERLAY_IDS[item_slot], [0.0, 0.0, w, h], dst, None)
                 });

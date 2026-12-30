@@ -73,13 +73,16 @@ there is no game patch. Another mod that draws over the filled map's slot can st
 | `src/png.rs` | Reads those textures' PNG files, with its tests and their files (`src/png_fixtures.rs`) |
 | `assets/map_preview/lang/en_us.json` | The settings page's text |
 
-Pictures are drawn using standalone GPU dynamic textures (`create_dynamic_texture`,
-`update_dynamic_texture_region`, `free_dynamic_texture`) for tooltips, high-resolution
-flat/bordered slots, and the derived frame and locked-glass overlays — one draw call per
-layer instead of hundreds of rectangles. Pixelated slots and the tilted "As map item"
-slot keep run-merged rectangles and rotated quads. A map being drawn is read again every
-tick, so it fills in as you explore. The mod only reads map data the client already has;
-it has no network, file or process access beyond Horizon's own settings for the mod.
+Pictures are drawn using standalone GPU dynamic textures (`create_dynamic_texture_with`
+using nearest filtering and clamp-to-edge addressing, `update_dynamic_texture_region`,
+`free_dynamic_texture`) for tooltips, high-resolution flat/bordered slots, tilted
+"As map item" slots (via `DrawContext::sprite_quad`), and the derived frame and
+locked-glass overlays — one draw call per layer instead of hundreds of rectangles or
+triangles. Pixelated slots keep run-merged rectangles and rotated quads. Each tick
+checks `map_revision` first so unchanged maps skip cloning `map_data`, while a map
+being explored uploads only its changed region. The mod only reads map data the client
+already has; it has no network, file or process access beyond Horizon's own settings
+for the mod.
 
 ```sh
 cargo test    # colours, picture layout, the frame and glass, and settings
